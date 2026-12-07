@@ -2,6 +2,7 @@
 
 import { usePathname } from "next/navigation"
 
+import { ResetButton } from "@/components/reset-button"
 import { ThemeToggle } from "@/components/theme-toggle"
 import { Separator } from "@/components/ui/separator"
 import { SidebarTrigger } from "@/components/ui/sidebar"
@@ -16,7 +17,8 @@ export function TopBar() {
       <SidebarTrigger className="-ml-1" />
       <Separator orientation="vertical" className="mr-2 data-[orientation=vertical]:h-4" />
       <h1 className="text-base font-medium">{title}</h1>
-      <div className="ml-auto">
+      <div className="ml-auto flex items-center gap-2">
+        <ResetButton />
         <ThemeToggle />
       </div>
     </header>

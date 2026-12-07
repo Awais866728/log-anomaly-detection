@@ -284,14 +284,19 @@ cd dashboard && npm run dev                           # dashboard on http://loca
 ```bash
 python -m src.streaming.collector                     # live: new lines from nginx, app, postgres, ssh
 
-python -m src.streaming.replay hdfs --rate 500        # replay a dataset's test set as if it were live
-python -m src.streaming.replay bgl --rate 2000 --limit 200000
+python -m src.streaming.replay hdfs --rate 2000 --limit 100000   # replay a dataset's test set as if it were live
+python -m src.streaming.replay bgl --rate 2000 --limit 60000
 python -m src.streaming.replay openssh --rate 500
 python -m src.streaming.replay apache --rate 200
 ```
 
 A replay sends the test part (last 30%) of a dataset into the stream at a chosen speed. The detection service
-handles it exactly like live logs. This is how we check that streaming gives the same results as offline: on
+handles it exactly like live logs. For HDFS, `--limit` takes the first test blocks that fit in that many lines and
+sends all of their lines, so every block is complete and scored; HDFS alerts appear when the replay ends, because a
+block is only scored once it is finished.
+
+To test one source at a time, press **Reset** in the dashboard (or `curl -X POST localhost:8000/api/reset`) before
+each replay: the service forgets its logs, alerts and counters and skips any lines still waiting in the stream. This is how we check that streaming gives the same results as offline: on
 HDFS, Random Forest reaches F1 0.9985 in both.
 
 ### The dashboard
@@ -302,7 +307,13 @@ HDFS, Random Forest reaches F1 0.9985 in both.
 | Live logs | the stream of incoming lines per source, with lines that belong to an alert highlighted |
 | Alerts | every alert with its level, the model that fired, and an explanation (SHAP / top events, missing and never-seen events, the raw log lines) |
 | Services | container state from `docker compose ps`, logs per minute, alerts per service, and the status of each pipeline stage |
-| Models | offline results per dataset, and the models loaded for each live service |
+| Models | the model trace (below), offline results per dataset, and the models loaded for each live service |
+
+The **model trace** (on the Alerts and Models pages) counts every window scored since the last reset, per source and
+per model: how many windows each model flagged and, for the labelled replays (HDFS, BGL), TP / FP / FN with
+precision, recall and F1. Each alert also shows every model's verdict (score against threshold), a plain-language
+summary, the events behind it (SHAP for Random Forest, the events the LSTM did not expect, events above or below
+their normal count for PCA and Isolation Forest) and the most frequent IP addresses and SSH users in its lines.
 
 There are two alert levels. **Alert** means a model flagged the window. **New template** means the only reason
 is a log event never seen in normal training.
@@ -311,11 +322,13 @@ is a log event never seen in normal training.
 
 | Endpoint | Returns |
 |---|---|
-| `GET /api/events` | server-sent events: `logs`, `alert`, `stats` |
+| `GET /api/events` | server-sent events: `logs`, `alert`, `stats`, `reset` |
 | `GET /api/logs`, `/api/alerts` | recent lines and alerts, kept per source |
 | `GET /api/stats` | counters, average detection latency, loaded packs |
 | `GET /api/system` | container state, log volume per minute, pipeline status |
 | `GET /api/models`, `/api/packs` | offline results, models loaded per source |
+| `GET /api/trace` | per source and model: windows scored and flagged, TP / FP / FN, precision / recall / F1 (labelled replays) |
+| `POST /api/reset` | forget logs, alerts and counters and skip what is waiting in the stream (one clean test at a time) |
 
 Settings are environment variables: `REDIS_URL`, `HDFS_IDLE_SECONDS`, `STREAM_START=0` (also read lines already
 in the stream), `DEDUPE_NEW_TEMPLATES=0` (a New-template warning on every window) and `ALERT_LOG=<file>` (also

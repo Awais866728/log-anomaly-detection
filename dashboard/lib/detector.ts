@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react"
 
 import type {
   Alert,
+  AlertEntities,
   AlertLevel,
   AlertSource,
   Health,
@@ -14,6 +15,7 @@ import type {
   PipelineStep,
   ServiceName,
   ServiceStatus,
+  Trace,
   VolumePoint,
 } from "@/lib/types"
 
@@ -33,6 +35,15 @@ interface ServiceEvent {
   normal_count: number
   missing: boolean
   unseen: boolean
+  unexpected?: number
+}
+
+interface ServiceVerdict {
+  flagged: boolean
+  score: number
+  threshold: number
+  probability: number
+  setting: string | null
 }
 
 export interface ServiceAlert {
@@ -58,6 +69,9 @@ export interface ServiceAlert {
   line_ids: number[]
   true_label: number | null
   status: "open" | "resolved"
+  summary?: string
+  scores?: Record<string, ServiceVerdict>
+  entities?: AlertEntities
 }
 
 interface ServiceLogLine {
@@ -70,6 +84,7 @@ interface ServiceLogLine {
 }
 
 export interface DetectorStats {
+  session: number
   lines: number
   windows: number
   logs_per_minute: number
@@ -136,7 +151,11 @@ export function toAlert(a: ServiceAlert): Alert {
       shap: e.shap,
       missing: e.missing,
       unseen: e.unseen,
+      unexpected: e.unexpected ?? null,
     })),
+    summary: a.summary,
+    verdicts: Object.entries(a.scores ?? {}).map(([model, v]) => ({ model, ...v, setting: v.setting ?? null })),
+    entities: a.entities ?? null,
     logLines: a.log_lines,
     level: a.level,
     flaggedBy: a.flagged_by,
@@ -167,6 +186,33 @@ export function getModelResults() {
 
 export function getPacks() {
   return getJson<PackInfo[]>("/api/packs")
+}
+
+// Start a clean test: the service forgets logs, alerts and counters and skips what is still waiting in the stream
+export async function resetDetector() {
+  const response = await fetch(`${DETECTOR_URL}/api/reset`, { method: "POST" })
+  if (!response.ok) throw new Error(`/api/reset: ${response.status}`)
+}
+
+const TRACE_POLL_MS = 2000
+
+// Per source and model: windows scored and flagged since the last reset (/api/trace), every 2 s
+export function useTrace(): { connection: Connection; trace: Trace | null } {
+  const [state, setState] = useState<{ connection: Connection; trace: Trace | null }>({ connection: "connecting", trace: null })
+  useEffect(() => {
+    let closed = false
+    const load = () =>
+      getJson<Trace>("/api/trace")
+        .then((trace) => !closed && setState({ connection: "live", trace }))
+        .catch(() => !closed && setState((prev) => ({ ...prev, connection: "offline" })))
+    load()
+    const timer = setInterval(load, TRACE_POLL_MS)
+    return () => {
+      closed = true
+      clearInterval(timer)
+    }
+  }, [])
+  return state
 }
 
 export interface SystemStatus {
@@ -259,18 +305,24 @@ export function useDetectorFeed({ paused = false } = {}): DetectorFeed {
 
   useEffect(() => {
     let closed = false
-    Promise.all([
-      getJson<ServiceLogLine[]>(`/api/logs?limit=${MAX_LINES}`),
-      getJson<ServiceAlert[]>(`/api/alerts?limit=${MAX_ALERTS}`),
-      getJson<DetectorStats>("/api/stats"),
-    ])
-      .then(([l, a, s]) => {
-        if (closed) return
-        setLines(addLines({}, l.map(toLogLine)))
-        setAlerts(addAlerts({}, a.map(toAlert)))
-        setStats(s)
-      })
-      .catch(() => !closed && setConnection("offline"))
+    // the detection service's session; it changes when the service restarts or is reset (POST /api/reset)
+    let session: number | null = null
+    // replace everything with the service's current state (also after a reset or restart: no old alerts kept)
+    const load = () =>
+      Promise.all([
+        getJson<ServiceLogLine[]>(`/api/logs?limit=${MAX_LINES}`),
+        getJson<ServiceAlert[]>(`/api/alerts?limit=${MAX_ALERTS}`),
+        getJson<DetectorStats>("/api/stats"),
+      ])
+        .then(([l, a, s]) => {
+          if (closed) return
+          session = s.session
+          setLines(addLines({}, l.map(toLogLine)))
+          setAlerts(addAlerts({}, a.map(toAlert)))
+          setStats(s)
+        })
+        .catch(() => !closed && setConnection("offline"))
+    load()
 
     const source = new EventSource(`${DETECTOR_URL}/api/events`)
     source.onopen = () => setConnection("live")
@@ -279,7 +331,18 @@ export function useDetectorFeed({ paused = false } = {}): DetectorFeed {
       const alert = toAlert(JSON.parse((e as MessageEvent).data))
       setAlerts((prev) => addAlerts(prev, [alert]))
     })
-    source.addEventListener("stats", (e) => setStats(JSON.parse((e as MessageEvent).data)))
+    source.addEventListener("reset", () => {
+      setLines({})
+      setAlerts({})
+    })
+    source.addEventListener("stats", (e) => {
+      const s: DetectorStats = JSON.parse((e as MessageEvent).data)
+      if (session !== null && s.session !== session) {
+        session = s.session
+        load()
+      }
+      setStats(s)
+    })
     source.addEventListener("logs", (e) => {
       if (pausedRef.current) return
       const fresh = (JSON.parse((e as MessageEvent).data) as ServiceLogLine[]).map(toLogLine)

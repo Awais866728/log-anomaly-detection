@@ -27,6 +27,23 @@ export interface EventContribution {
   missing?: boolean
   // event never seen in normal training (a new template)
   unseen?: boolean
+  // LSTM: how many times this event was outside the model's top-k predictions
+  unexpected?: number | null
+}
+
+// One model's verdict on the window: every model of the source, also those that did not flag it
+export interface ModelVerdict {
+  model: string
+  flagged: boolean
+  score: number
+  threshold: number
+  probability: number
+  setting: string | null
+}
+
+export interface AlertEntities {
+  ips: [string, number][]
+  users: [string, number][]
 }
 
 export interface Alert {
@@ -49,6 +66,43 @@ export interface Alert {
   latencyMs?: number // from the last line reaching the stream to the alert
   lineIds?: number[]
   trueLabel?: number | null // replay only: 1 if the window is labelled anomalous
+  summary?: string // plain-language explanation from the detection service
+  verdicts?: ModelVerdict[]
+  entities?: AlertEntities | null
+}
+
+// /api/trace: per source and model, the windows scored and flagged since the last reset
+export interface TraceModelRow {
+  model: string
+  flagged: number
+  flag_rate: number | null
+  tp: number
+  fp: number
+  fn: number
+  tn: number
+  precision?: number | null
+  recall?: number | null
+  f1?: number | null
+}
+
+export interface TraceSource {
+  source: string
+  key: string
+  mode: "live" | "replay"
+  lines: number
+  windows: number
+  labelled: boolean
+  anomalous_windows: number
+  windows_with_new_template: number
+  alerts: number
+  new_template_alerts: number
+  models: TraceModelRow[]
+}
+
+export interface Trace {
+  session: number
+  waiting: number | null // stream entries the detector hasn't read yet
+  sources: TraceSource[]
 }
 
 // null = not known yet (no line received / docker not readable): shown as "no data yet"

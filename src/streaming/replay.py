@@ -12,7 +12,9 @@ minute on (1-minute windows). Apache: every line from the first test window on (
 For OpenSSH and Apache the reset message also carries the line parser's state (year, last timestamp), so the
 detector reads timestamps exactly as time_windows.parse_timed_log did. A "reset" message starts the replay and a "flush" message
 ends it: after a complete replay the detector scores the blocks still open; after one cut short by --limit it
-drops them, because a block cut off in the middle doesn't look like any training block.
+drops them, because a block cut off in the middle doesn't look like any training block. For HDFS, --limit picks the
+first test blocks that fit in that many lines and sends all their lines, so the replay is complete and every block is
+scored.
 """
 
 import argparse
@@ -20,6 +22,7 @@ import json
 import re
 import time
 
+import numpy as np
 import pandas as pd
 import redis
 from tqdm import tqdm
@@ -32,14 +35,38 @@ RAW, PROCESSED = ROOT / "data" / "raw", ROOT / "data" / "processed"
 BLOCK_RE = re.compile(r"blk_-?\d+")
 
 
-def hdfs_lines():
-    """Test-set HDFS lines, in file order."""
-    _, test = time_split(pd.read_parquet(PROCESSED / "hdfs_sequences.parquet", columns=["BlockId", "order"]), 0.7)
+def hdfs_lines(limit=None):
+    """Test-set HDFS lines, in file order.
+
+    With limit: only the first test blocks whose lines add up to at most `limit`, and all of their lines, so every
+    replayed block is complete and gets scored (cutting the file at `limit` lines would leave every block open).
+    The generator stops once the last line of those blocks has been sent.
+    """
+    columns = ["BlockId", "order"] + (["EventSequence"] if limit else [])
+    _, test = time_split(pd.read_parquet(PROCESSED / "hdfs_sequences.parquet", columns=columns), 0.7)
+    remaining = None
+    if limit:
+        lengths = test["EventSequence"].map(len).to_numpy()
+        n_blocks = max(1, int(np.searchsorted(np.cumsum(lengths), limit, side="right")))
+        test = test.iloc[:n_blocks]
+        remaining = dict(zip(test["BlockId"], lengths[:n_blocks]))  # lines still to send per block
+        left = int(lengths[:n_blocks].sum())
+        print(f"hdfs: {n_blocks:,} complete test blocks, {left:,} lines", flush=True)
     test_blocks = set(test["BlockId"])
     with open(RAW / "HDFS" / "HDFS.log", encoding="utf-8", errors="replace") as f:
         for line in f:
-            if "blk_" in line and any(b in test_blocks for b in BLOCK_RE.findall(line)):
-                yield line.rstrip("\n")
+            if "blk_" not in line:
+                continue
+            blocks = [b for b in dict.fromkeys(BLOCK_RE.findall(line)) if b in test_blocks]
+            if not blocks:
+                continue
+            yield line.rstrip("\n")
+            if remaining is not None:
+                for b in blocks:  # counted once per block, as in hdfs_features
+                    remaining[b] -= 1
+                    left -= 1
+                if left <= 0:
+                    return
 
 
 def bgl_lines(window_size=20):
@@ -104,8 +131,10 @@ def main():
 
     r = redis.Redis.from_url(REDIS_URL)
     state = None
+    limit = args.limit
     if args.dataset == "hdfs":
-        start, lines = 0, hdfs_lines()
+        start, lines = 0, hdfs_lines(args.limit)
+        limit = None  # hdfs_lines already stops after the last line of the chosen blocks: the replay is complete
     elif args.dataset == "bgl":
         start, lines = bgl_lines()
     else:
@@ -128,11 +157,12 @@ def main():
                 pipe.execute()
                 bar.update(batch)
                 time.sleep(max(0.0, began + sent / args.rate - time.monotonic()))
-            if args.limit and sent >= args.limit:
+            if limit and sent >= limit:
                 break
         pipe.execute()
-    # a replay cut short by --limit leaves HDFS blocks unfinished; the detector drops those instead of scoring them
-    complete = not (args.limit and sent >= args.limit)
+    complete = not (limit and sent >= limit)  # cut short: the detector drops the windows still open
+    if args.dataset == "hdfs":
+        print("hdfs: a block is scored when it is finished, so its alerts appear when the replay ends", flush=True)
     r.xadd(STREAM, {"source": args.dataset, "kind": "flush", "complete": int(complete)}, maxlen=STREAM_MAXLEN,
            approximate=True)
     print(f"sent {sent:,} lines in {time.monotonic() - began:.0f} s")

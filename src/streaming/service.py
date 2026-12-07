@@ -6,8 +6,11 @@ Replay sources (hdfs, bgl, and the unlabelled openssh, apache) use the packs bui
 use the packs trained on collected normal logs (python -m src.streaming.packs replay / live). A source without a
 pack is still shown on the live log page but not scored.
 
-Endpoints: GET /api/logs, /api/alerts, /api/stats, /api/models, /api/packs, /api/system, /health and GET /api/events
-(server-sent events: "logs", "alert" and "stats"). /api/system has the container state from `docker compose ps`, log
+Endpoints: GET /api/logs, /api/alerts, /api/stats, /api/models, /api/packs, /api/system, /api/trace, /health,
+GET /api/events (server-sent events: "logs", "alert", "stats" and "reset") and POST /api/reset. /api/trace counts, per
+source and per model, the windows scored and flagged (with TP / FP / FN / TN and precision / recall / F1 where the
+replay has labels). POST /api/reset forgets all logs, alerts and counters and skips whatever is still waiting in the
+stream, so one source can be tested at a time. /api/system has the container state from `docker compose ps`, log
 lines per minute per service and the pipeline status. /api/logs keeps the last lines per source, so a fast
 replay doesn't push the live services out. Set ALERT_LOG=<path> to also keep every alert in a JSON-lines file, and
 LIVE_PACK_SUFFIX=_long to load the live packs trained on the long normal run (models/stream_<service>_long.joblib).
@@ -16,6 +19,7 @@ LIVE_PACK_SUFFIX=_long to load the live packs trained on the long normal run (mo
 import asyncio
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -48,6 +52,11 @@ COMPOSE_PS = ["docker", "compose", "-f", str(ROOT / "docker" / "docker-compose.y
 VOLUME_MINUTES = 30  # per-minute line counts kept per source
 COLLECTOR_STALE = 120  # seconds without a live line before the collector is shown as a warning
 QUEUE_WARN = 1000  # stream entries waiting to be read before the queue is shown as a warning
+IP_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+# SSH user names: "Failed password for root", "password for invalid user admin", "Invalid user test from", "user=root"
+USER_RE = re.compile(r"(?:[Ii]nvalid user|password for(?: invalid user)?|failures for|\buser=)\s*([^\s;\[\]]+)")
+SSH_SOURCES = {"openssh", "ssh"}  # user names are only looked for in these
+TRACE_KEYS = ("flagged", "tp", "fp", "fn", "tn")
 
 
 class Detector:
@@ -73,6 +82,10 @@ class Detector:
         self.line_id = 0
         self.hdfs_labels = None
         self.stop = threading.Event()
+        self.reset_requested = threading.Event()
+        self.session = self.started  # changes on reset, so an open dashboard knows to drop what it has
+        self.trace = {}  # source -> windows scored, per-model counts (see _trace)
+        self.source_lines = Counter()  # source -> lines received
 
     def _new_windows(self, source, start=0):
         if source == "hdfs":
@@ -90,6 +103,11 @@ class Detector:
         last_id, last_tick = START_ID, 0.0
         while not self.stop.is_set():
             try:
+                if self.reset_requested.is_set():  # done here, in the thread that owns the windows
+                    newest = r.xrevrange(STREAM, count=1)
+                    last_id = self.last_id = newest[0][0] if newest else "0"  # skip what is still waiting
+                    self._reset()
+                    self.reset_requested.clear()
                 batch = r.xread({STREAM: last_id}, count=1000, block=1000) or []
             except redis.ConnectionError:
                 time.sleep(2)
@@ -117,6 +135,20 @@ class Detector:
                 self._prune(last_tick)
                 self.broadcast("stats", self.stats())
 
+    def _reset(self):
+        """Forget every log line, alert and counter and start new windows; the packs stay loaded."""
+        with self.lock:
+            self.started = self.session = time.time()
+            self.logs, self.alerts, self.trace = {}, {}, {}
+            self.counts, self.source_lines = Counter(), Counter()
+            self.received.clear()
+            self.per_second, self.per_minute, self.last_received = {}, {}, {}
+        self.windows = {s: self._new_windows(s) for s in self.packs}
+        self.warned = {s: set() for s in self.packs}
+        self.timed = {s: TimedLogParser(d) for s, d in TIMED_DATASETS.items()}
+        self.broadcast("reset", {"session": self.session})
+        self.broadcast("stats", self.stats())
+
     def handle(self, entry_id, fields):
         source, kind = fields.get("source"), fields.get("kind", "line")
         received = int(entry_id.split("-")[0]) / 1000
@@ -141,8 +173,9 @@ class Detector:
         raw = fields.get("line", "")
         self.line_id += 1
         self.counts["lines"] += 1
-        self.received.append(received)
-        with self.lock:
+        with self.lock:  # stats() reads these from the API threads
+            self.received.append(received)
+            self.source_lines[source] += 1
             self.per_second.setdefault(source, Counter())[int(received)] += 1
             self.per_minute.setdefault(source, Counter())[int(received // 60) * 60] += 1
             self.last_received[source] = received
@@ -190,15 +223,26 @@ class Detector:
     def alert(self, window, verdicts, x, unseen):
         pack = self.packs[window.source]
         self.counts["windows"] += 1
-        alert = pack.explain(window.window_id, window.events, verdicts, x, unseen)
-        if alert is None:
+        true_label = self._true_label(window)
+        self._trace(window.source, verdicts, unseen, true_label)
+        flagged = any(v["flagged"] for v in verdicts.values())
+        if not flagged and not unseen:
             return
-        if alert["level"] == "New template" and DEDUPE_NEW_TEMPLATES:
-            fresh = [e for e in unseen if e not in self.warned[window.source]]
-            if not fresh:
-                self.counts["new_template_repeats"] += 1
-                return
+        # checked before explaining: explanations are the slow part, and most repeats would be dropped anyway
+        if not flagged and DEDUPE_NEW_TEMPLATES and all(e in self.warned[window.source] for e in unseen):
+            self.counts["new_template_repeats"] += 1
+            return
+        alert = pack.explain(window.window_id, window.events, verdicts, x, unseen)
         self.warned[window.source].update(unseen)
+        entities = self._entities(window)
+        if entities["ips"] or entities["users"]:
+            found = []
+            if entities["ips"]:
+                found.append("IP addresses: " + ", ".join(f"{ip} ({n})" for ip, n in entities["ips"]))
+            if entities["users"]:
+                found.append("users: " + ", ".join(f"{u} ({n})" for u, n in entities["users"]))
+            alert["summary"] += " Most frequent " + "; ".join(found) + "."
+        alert["entities"] = entities
 
         now = time.time()
         self.counts[alert["level"]] += 1
@@ -213,7 +257,7 @@ class Detector:
             "latency_ms": round((now - window.last_received) * 1000),
             "log_lines": [raw for _, raw in window.lines],
             "line_ids": [i for i, _ in window.lines],
-            "true_label": self._true_label(window),
+            "true_label": true_label,
             "status": "open",
         })
         line = json.dumps(alert, default=_jsonable)
@@ -224,6 +268,73 @@ class Detector:
         with self.lock:
             self.alerts.setdefault(alert["source"], deque(maxlen=MAX_ALERTS)).appendleft(alert)
         self.broadcast("alert", alert)
+
+    def _trace(self, source, verdicts, unseen, label):
+        """Count one scored window for every model of its source: flagged or not, and against the true label."""
+        def count(c, flagged):
+            c["flagged"] += flagged
+            if label is not None:
+                c[("tp" if flagged else "fn") if label else ("fp" if flagged else "tn")] += 1
+
+        with self.lock:
+            t = self.trace.setdefault(source, {"windows": 0, "labelled": 0, "anomalous": 0, "with_unseen": 0,
+                                               "models": {m: Counter() for m in verdicts}, "any": Counter(),
+                                               "unseen_rule": Counter(), "any_or_unseen": Counter()})
+            t["windows"] += 1
+            t["with_unseen"] += bool(unseen)
+            if label is not None:
+                t["labelled"] += 1
+                t["anomalous"] += int(label)
+            for m, v in verdicts.items():
+                count(t["models"].setdefault(m, Counter()), bool(v["flagged"]))
+            flagged = any(v["flagged"] for v in verdicts.values())
+            count(t["any"], flagged)
+            count(t["unseen_rule"], bool(unseen))  # the New-template rule: an event never seen in normal training
+            count(t["any_or_unseen"], flagged or bool(unseen))
+
+    def trace_report(self):
+        """Per source: lines received, windows scored, alerts raised, and every model's counts (see _trace)."""
+        def row(name, c, t):
+            out = {"model": name, **{k: c.get(k, 0) for k in TRACE_KEYS},
+                   "flag_rate": round(c.get("flagged", 0) / t["windows"], 4) if t["windows"] else None}
+            if t["labelled"]:
+                tp, fp, fn = c.get("tp", 0), c.get("fp", 0), c.get("fn", 0)
+                p = tp / (tp + fp) if tp + fp else None
+                rc = tp / (tp + fn) if tp + fn else None
+                out.update(precision=None if p is None else round(p, 4), recall=None if rc is None else round(rc, 4),
+                           f1=round(2 * p * rc / (p + rc), 4) if p and rc else (0.0 if p is not None and rc is not None else None))
+            return out
+
+        with self.lock:
+            alerts = Counter((a["source"], a["level"]) for q in self.alerts.values() for a in q)
+            sources = sorted(set(self.trace) | {s for s in self.source_lines if s in self.packs},
+                             key=lambda s: (s in LIVE_SERVICES, s))
+            report = []
+            for s in sources:
+                t = self.trace.get(s) or {"windows": 0, "labelled": 0, "anomalous": 0, "with_unseen": 0, "models": {}}
+                label = SOURCE_LABEL.get(s, s)
+                order = [m for m in self.packs[s].detectors]
+                report.append({
+                    "source": label, "key": s, "mode": self.packs[s].mode, "lines": self.source_lines.get(s, 0),
+                    "windows": t["windows"], "labelled": t["labelled"] > 0, "anomalous_windows": t["anomalous"],
+                    "windows_with_new_template": t["with_unseen"],
+                    "alerts": alerts.get((label, "Alert"), 0), "new_template_alerts": alerts.get((label, "New template"), 0),
+                    "models": [row(m, t["models"].get(m, Counter()), t) for m in order] + [
+                        row("Any model", t.get("any", Counter()), t),
+                        row("New-template rule", t.get("unseen_rule", Counter()), t),
+                        row("Any model or new template", t.get("any_or_unseen", Counter()), t)],
+                })
+        waiting = queue_status(self)
+        return {"session": self.session, "waiting": waiting["waiting"] if waiting else None, "sources": report}
+
+    def _entities(self, window, n=3):
+        """The most frequent IP addresses (and, for SSH, user names) in the window's kept lines."""
+        ips, users = Counter(), Counter()
+        for _, raw in window.lines:
+            ips.update(set(IP_RE.findall(raw)))
+            if window.source in SSH_SOURCES:
+                users.update(set(USER_RE.findall(raw)))
+        return {"ips": ips.most_common(n), "users": users.most_common(n)}
 
     def _describe(self, window):
         if window.source == "hdfs":
@@ -256,9 +367,11 @@ class Detector:
             alerts = self.all_alerts()
             latencies = [a["latency_ms"] for a in alerts[:100]]
             open_alerts = Counter(a["level"] for a in alerts)
+            per_minute = sum(1 for t in self.received if t > now - 60)  # under the lock: the stream thread appends
         return {
+            "session": self.session,
             "lines": self.counts["lines"], "windows": self.counts["windows"],
-            "logs_per_minute": sum(1 for t in self.received if t > now - 60),
+            "logs_per_minute": per_minute,
             "alerts": open_alerts.get("Alert", 0), "new_templates": open_alerts.get("New template", 0),
             "new_template_repeats": self.counts["new_template_repeats"],
             "avg_detection_latency_ms": round(sum(latencies) / len(latencies)) if latencies else None,
@@ -465,7 +578,7 @@ async def lifespan(app):
 
 app = FastAPI(title="Log anomaly detection service", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("CORS_ORIGINS", "http://localhost:3000").split(","),
-                   allow_methods=["GET"], allow_headers=["*"])
+                   allow_methods=["GET", "POST"], allow_headers=["*"])
 
 
 @app.get("/health")
@@ -506,6 +619,18 @@ def packs():
 @app.get("/api/system")
 def system():
     return system_status(detector)
+
+
+@app.get("/api/trace")
+def trace():
+    return detector.trace_report()
+
+
+@app.post("/api/reset")
+def reset():
+    """Start a clean test: forget logs, alerts and counters, and skip the lines still waiting in the stream."""
+    detector.reset_requested.set()
+    return {"status": "reset requested"}
 
 
 @app.get("/api/events")

@@ -311,20 +311,23 @@ class Pack:
         if name == "LSTM":
             for i, events in enumerate(windows):
                 seq = [e for e in events if e in d["vocab"]]
-                s = 0.0
+                s, unexpected = 0.0, []
                 if len(seq) >= 2:
                     ranks, seq_idx = next_event_ranks(self.lstm, [seq], d["vocab"], H)
                     s = float(_miss_share([seq], ranks, seq_idx, d["known"], d["k"])[0])
-                verdicts[i][name] = {"flagged": s > 0, "score": s, "probability": self._percentile(d, s)}
+                    # the events the LSTM did not have in its top k predictions: the reason it flags the window
+                    unexpected = [e for e, r in zip(seq[1:], ranks[: len(seq) - 1]) if r >= d["k"] and e in d["known"]]
+                verdicts[i][name] = {"flagged": s > 0, "score": s, "probability": self._percentile(d, s),
+                                     "threshold": 0.0, "unexpected": unexpected, "checked": max(len(seq) - 1, 0)}
         elif name == "Random Forest":
             proba = d["model"].predict_proba(pd.DataFrame(X, columns=self.event_cols))[:, 1]
             for i, p in enumerate(proba):
-                verdicts[i][name] = {"flagged": bool(p >= 0.5), "score": float(p), "probability": float(p)}
+                verdicts[i][name] = {"flagged": bool(p >= 0.5), "score": float(p), "probability": float(p), "threshold": 0.5}
         else:
             scores = d["model"].score(X_zeroed if d["zero_unseen"] else X)
             for i, s in enumerate(scores):
                 verdicts[i][name] = {"flagged": bool(s > d["threshold"]), "score": float(s),
-                                     "probability": self._percentile(d, float(s))}
+                                     "probability": self._percentile(d, float(s)), "threshold": float(d["threshold"])}
 
     @staticmethod
     def _percentile(d, s):
@@ -335,52 +338,96 @@ class Pack:
         """explain_alert-style dict for a window, or None if nothing flags it.
 
         level "Alert": a model flags the window; level "New template": the only reason is an event never seen in
-        normal training. Events with count 0 are expected-but-missing events (SHAP or count deviation).
+        normal training. top_events depend on the model named: SHAP for Random Forest, the events it did not
+        expect for the LSTM, the events most above (then below) their normal count for PCA and Isolation Forest.
+        Every unseen event is listed too. "scores" has every model's verdict, also those that did not flag.
         """
         flagged = [m for m in MODEL_ORDER if verdicts.get(m, {}).get("flagged")]
         if not flagged and not unseen:
             return None
         level = "Alert" if flagged else "New template"
         model = flagged[0] if flagged else None
-        rf = self.detectors.get("Random Forest")
-        x_df = pd.DataFrame([x], columns=self.event_cols)
-        base = None
-        if rf is not None and (model == "Random Forest" or not flagged):
-            try:  # Taimoor's explain_alert: SHAP for Random Forest flags, unseen templates otherwise
-                base = explain_alert(rf["model"], x_df, window_id, self.dataset, self.event_cols, self.templates,
-                                     self.unseen, model_name="Random Forest", background=self.background)
-            except ValueError:  # the unseen events are brand-new templates, not model columns
-                base = None
-        if base is None:
-            base = {"window_id": window_id, "dataset": self.dataset, "model": model or "unseen-event rule",
-                    "anomaly_probability": round(verdicts[model]["probability"], 4) if model else 1.0,
-                    "reason": "model" if flagged else "unseen event",
-                    "top_events": self._deviation_events(x) if flagged else []}
-        if unseen:  # also list every unseen template (brand-new ones included): often the actual cause
-            listed = {e["event"] for e in base["top_events"]}
-            counts = pd.Series(events).value_counts()
-            base["top_events"] += [{"event": e, "template": self.template(e), "count": int(counts[e]), "shap": None,
-                                    "unseen": True} for e in unseen if e not in listed]
-        if not flagged:
-            base["model"] = "unseen-event rule"
-        elif model != "Random Forest":
-            base["model"], base["anomaly_probability"] = model, round(verdicts[model]["probability"], 4)
-        for e in base["top_events"]:
+        counts = pd.Series(events).value_counts()
+        top = []
+        if model == "Random Forest":  # SHAP; only here, because it is the slow part (tens of ms per window)
+            try:
+                top = explain_alert(self.detectors["Random Forest"]["model"], pd.DataFrame(x[None, :], columns=self.event_cols),
+                                    window_id, self.dataset, self.event_cols, self.templates, self.unseen,
+                                    model_name="Random Forest", background=self.background)["top_events"]
+            except ValueError:
+                top = self._deviation_events(x)
+        elif model == "LSTM":
+            top = self._unexpected_events(verdicts["LSTM"]["unexpected"], counts)
+            listed = {e["event"] for e in top}
+            top += [e for e in self._deviation_events(x, n_up=2, n_down=1) if e["event"] not in listed]
+        elif model:
+            top = self._deviation_events(x)
+        listed = {e["event"] for e in top}
+        # every unseen template (brand-new ones included): often the actual cause
+        top += [{"event": e, "template": self.template(e), "count": int(counts[e]), "shap": None, "unseen": True}
+                for e in unseen if e not in listed]
+        for e in top:
             i = self.col_index.get(e["event"])
             e["normal_count"] = round(float(self.normal_mean[i]), 2) if i is not None else 0.0
             e["missing"] = e["count"] == 0
             e.setdefault("unseen", e["event"] not in self.normal_seen)
-        base.update(level=level, flagged_by=flagged, unseen_events=unseen,
-                    setting=self.settings.get(model) if model else None,
-                    scores={m: {"flagged": bool(v["flagged"]), "score": round(v["score"], 4)} for m, v in verdicts.items()})
-        return base
+        scores = {m: {"flagged": bool(v["flagged"]), "score": round(v["score"], 4), "threshold": round(v.get("threshold", 0.0), 4),
+                      "probability": round(v["probability"], 4), "setting": self.settings.get(m)} for m, v in verdicts.items()}
+        return {"window_id": window_id if isinstance(window_id, str) else int(window_id), "dataset": self.dataset,
+                "model": model or "unseen-event rule",
+                "anomaly_probability": round(verdicts[model]["probability"], 4) if model else 1.0,
+                "reason": "model" if flagged else "unseen event", "top_events": top, "level": level,
+                "flagged_by": flagged, "unseen_events": unseen, "setting": self.settings.get(model) if model else None,
+                "scores": scores, "summary": self._summary(flagged, top, verdicts)}
 
-    def _deviation_events(self, x, n=3):
-        """Top n events by |count - normal mean|, for models without SHAP; shap is None."""
-        diff = np.abs(x - self.normal_mean)
-        top = np.argsort(-diff, kind="stable")[:n]
+    def _deviation_events(self, x, n_up=3, n_down=2):
+        """For models without SHAP: the n_up events most above their normal count, then the n_down most below it
+        (among events seen at least once per normal window on average); shap is None."""
+        diff = x - self.normal_mean
+        up = [i for i in np.argsort(-diff, kind="stable")[:n_up] if diff[i] > 0]
+        down = [i for i in np.argsort(diff, kind="stable") if diff[i] < 0 and self.normal_mean[i] >= 1][:n_down]
         return [{"event": self.event_cols[i], "template": self.template(self.event_cols[i]), "count": int(x[i]),
-                 "shap": None} for i in top if diff[i] > 0]
+                 "shap": None} for i in up + down]
+
+    def _unexpected_events(self, unexpected, counts, n=3):
+        """LSTM: the events it did not predict, most often first, with how many times each was not predicted."""
+        ranked = pd.Series(unexpected, dtype=object).value_counts().head(n)
+        return [{"event": e, "template": self.template(e), "count": int(counts.get(e, 0)), "shap": None,
+                 "unexpected": int(c)} for e, c in ranked.items()]
+
+    @staticmethod
+    def _summary(flagged, top, verdicts):
+        """One or two plain sentences: who flagged the window and which events made it unusual."""
+        def short(t, n=70):
+            return f"'{t[:n]}…'" if len(t) > n else f"'{t}'"
+
+        def times(c):
+            return f"{c}×"
+
+        if not flagged:
+            new = [e for e in top if e.get("unseen")]
+            return ("No model flagged this window; it contains a log event never seen in normal training: "
+                    + ", ".join(f"{short(e['template'])} ({times(e['count'])})" for e in new[:2]) + ".")
+        parts = [f"{', '.join(flagged)} flagged this window."]
+        lstm = verdicts.get("LSTM", {})
+        if flagged[0] == "LSTM" and lstm.get("unexpected"):
+            first = next(e for e in top if e.get("unexpected"))
+            parts.append(f"The LSTM did not expect {len(lstm['unexpected'])} of the {lstm['checked']} events it checked, "
+                         f"most often {short(first['template'])}.")
+        known = [e for e in top if not e.get("unexpected") and not e.get("unseen")]
+        more = [e for e in known if e["count"] > e["normal_count"]][:2]
+        fewer = [e for e in known if e["count"] < e["normal_count"]][:1]
+        new = [e for e in top if e.get("unseen")][:2]
+        if more:
+            parts.append("More than normal: " + "; ".join(
+                f"{short(e['template'])} {times(e['count'])} (normal ≈ {e['normal_count']:g})" for e in more) + ".")
+        if fewer:
+            e = fewer[0]
+            what = "Missing" if e["count"] == 0 else "Fewer than normal"
+            parts.append(f"{what}: {short(e['template'])} {times(e['count'])} (normal ≈ {e['normal_count']:g}).")
+        if new:
+            parts.append("Never seen in normal training: " + "; ".join(f"{short(e['template'])} {times(e['count'])}" for e in new) + ".")
+        return " ".join(parts)
 
 
 def main():

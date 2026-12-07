@@ -6,7 +6,8 @@ import { chartConfigFor, SeriesLegend, type Series } from "@/components/chart-se
 import { StatusBadge } from "@/components/status-badge"
 import { ChartContainer, ChartLegend, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
-import type { Alert } from "@/lib/types"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import type { Alert, ModelVerdict } from "@/lib/types"
 
 const SERIES: Series[] = [
   { key: "count", label: "In this window", style: 0 },
@@ -20,6 +21,52 @@ function Section({ title, children }: { title: string; children: React.ReactNode
       <h3 className="text-sm font-medium">{title}</h3>
       {children}
     </section>
+  )
+}
+
+// a score next to its threshold: Random Forest probability, PCA / Isolation Forest score, LSTM share of unexpected events
+function formatScore(v: number) {
+  return Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 1 ? v.toFixed(2) : v.toFixed(3)
+}
+
+function rule(v: ModelVerdict) {
+  if (v.model === "LSTM") return "flags if any event is outside its top-k predictions"
+  if (v.model === "Random Forest") return "flags if probability ≥ 0.5"
+  return `flags if score > threshold`
+}
+
+function VerdictTable({ verdicts }: { verdicts: ModelVerdict[] }) {
+  return (
+    <Table>
+      <TableHeader>
+        <TableRow>
+          <TableHead>Model</TableHead>
+          <TableHead>Verdict</TableHead>
+          <TableHead className="text-right">Score</TableHead>
+          <TableHead className="text-right">Threshold</TableHead>
+          <TableHead className="text-right">Above normal</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {verdicts.map((v) => (
+          <TableRow key={v.model}>
+            <TableCell className="whitespace-normal">
+              <p className="font-medium">{v.model}</p>
+              <p className="text-xs text-muted-foreground">
+                {v.setting ? `${v.setting}; ` : ""}
+                {rule(v)}
+              </p>
+            </TableCell>
+            <TableCell>
+              <StatusBadge tone={v.flagged ? "critical" : "healthy"} label={v.flagged ? "flagged" : "normal"} />
+            </TableCell>
+            <TableCell className="text-right tabular-nums">{formatScore(v.score)}</TableCell>
+            <TableCell className="text-right tabular-nums">{formatScore(v.threshold)}</TableCell>
+            <TableCell className="text-right tabular-nums">{Math.round(v.probability * 100)}%</TableCell>
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
   )
 }
 
@@ -43,6 +90,10 @@ function summaryItems(alert: Alert): [string, string][] {
       ["Flagged by", alert.flaggedBy?.length ? alert.flaggedBy.join(", ") : "unseen-event rule only"]
     )
   }
+  const ips = alert.entities?.ips ?? []
+  const users = alert.entities?.users ?? []
+  if (ips.length) items.push(["Most frequent IP addresses", ips.map(([ip, n]) => `${ip} (${n})`).join(", ")])
+  if (users.length) items.push(["Users in these lines", users.map(([u, n]) => `${u} (${n})`).join(", ")])
   if (alert.trueLabel != null) items.push(["True label (replay)", alert.trueLabel ? "anomaly" : "normal"])
   else if (alert.source === "openssh (replay)" || alert.source === "apache (replay)")
     items.push(["True label (replay)", "none: this dataset has no labels"])
@@ -75,6 +126,7 @@ export function AlertSheet({ alert, onClose }: { alert: Alert | null; onClose: (
               </Section>
 
               <Section title="Why this alert">
+                {alert.summary && <p className="text-sm leading-relaxed">{alert.summary}</p>}
                 <ChartContainer config={chartConfig} className="aspect-auto h-56 w-full">
                   <BarChart data={alert.events.map((e, i) => ({ ...e, rank: `#${i + 1}` }))} layout="vertical" margin={{ left: 0, right: 12 }}>
                     <CartesianGrid horizontal={false} />
@@ -94,7 +146,13 @@ export function AlertSheet({ alert, onClose }: { alert: Alert | null; onClose: (
                       <div className="min-w-0 space-y-0.5">
                         <p>
                           <span className="font-medium">{event.label}</span>
-                          {event.unseen && <span className="text-warning"> (new template)</span>}{" "}
+                          {event.unseen && <span className="text-warning"> (new template)</span>}
+                          {event.unexpected != null && (
+                            <span className="text-critical">
+                              {" "}
+                              (not expected by the LSTM {event.unexpected} {event.unexpected === 1 ? "time" : "times"})
+                            </span>
+                          )}{" "}
                           {event.missing ? (
                             <strong>expected but missing</strong>
                           ) : (
@@ -114,6 +172,15 @@ export function AlertSheet({ alert, onClose }: { alert: Alert | null; onClose: (
                   ))}
                 </ol>
               </Section>
+
+              {alert.verdicts && alert.verdicts.length > 0 && (
+                <Section title="Every model's verdict on this window">
+                  <VerdictTable verdicts={alert.verdicts} />
+                  <p className="text-xs text-muted-foreground">
+                    Above normal: share of normal training windows that scored lower (for Random Forest: its probability).
+                  </p>
+                </Section>
+              )}
 
               <Section title="Raw log lines">
                 {/* one log line per row; long lines scroll sideways inside the box */}

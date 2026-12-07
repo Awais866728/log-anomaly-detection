@@ -55,7 +55,12 @@ export function AlertsTable({ title, alerts, showStatus = false, onSelect }: Ale
                     <StatusBadge tone={alert.status === "open" ? "neutral" : "healthy"} label={alert.status} />
                   </TableCell>
                 )}
-                <TableCell className="min-w-64 whitespace-normal text-muted-foreground">{alert.reason}</TableCell>
+                <TableCell className="min-w-64 whitespace-normal text-muted-foreground">
+                  {/* the service's plain-language summary when there is one; full text in the alert sheet */}
+                  <span className="line-clamp-2" title={alert.summary ?? alert.reason}>
+                    {alert.summary ?? alert.reason}
+                  </span>
+                </TableCell>
               </TableRow>
             ))}
           </TableBody>
