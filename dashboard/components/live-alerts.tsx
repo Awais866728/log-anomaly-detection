@@ -2,7 +2,7 @@
 
 import { AlertsExplorer } from "@/components/alerts-explorer"
 import { ConnectionNotice } from "@/components/connection-notice"
-import { ModelTrace } from "@/components/model-trace"
+import { TraceStrip } from "@/components/trace-strip"
 import { useDetectorFeed, useTrace } from "@/lib/detector"
 
 // Alerts page: alerts from the detection service, updated as they are produced
@@ -12,7 +12,7 @@ export function LiveAlerts() {
   return (
     <>
       <ConnectionNotice connection={connection} />
-      <ModelTrace trace={trace} />
+      <TraceStrip trace={trace} />
       <AlertsExplorer alerts={alerts} />
     </>
   )

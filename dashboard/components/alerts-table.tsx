@@ -1,5 +1,6 @@
 "use client"
 
+import { AgreementBadge } from "@/components/agreement-badge"
 import { StatusBadge } from "@/components/status-badge"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -46,7 +47,12 @@ export function AlertsTable({ title, alerts, showStatus = false, onSelect }: Ale
               >
                 <TableCell className="font-mono text-xs tabular-nums">{alert.time}</TableCell>
                 <TableCell className="font-mono text-xs">{alert.source}</TableCell>
-                <TableCell>{alert.model}</TableCell>
+                <TableCell>
+                  <div className="flex flex-col items-start gap-1">
+                    {alert.model}
+                    <AgreementBadge alert={alert} />
+                  </div>
+                </TableCell>
                 <TableCell>
                   <StatusBadge tone={alert.severity} label={alert.level ?? alert.severity} />
                 </TableCell>

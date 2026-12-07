@@ -3,6 +3,7 @@
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts"
 
 import { chartConfigFor, SeriesLegend, type Series } from "@/components/chart-series"
+import { AgreementBadge } from "@/components/agreement-badge"
 import { StatusBadge } from "@/components/status-badge"
 import { ChartContainer, ChartLegend, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
@@ -29,19 +30,21 @@ function formatScore(v: number) {
   return Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 1 ? v.toFixed(2) : v.toFixed(3)
 }
 
-function rule(v: ModelVerdict) {
-  if (v.model === "LSTM") return "flags if any event is outside its top-k predictions"
-  if (v.model === "Random Forest") return "flags if probability ≥ 0.5"
-  return `flags if score > threshold`
+// what each model looks at, and when it flags a window
+const CHECKS: Record<string, string> = {
+  PCA: "checks the mix of event counts; flags if the pattern can't be rebuilt from normal windows (score > threshold)",
+  "Isolation Forest": "checks how rare the event counts are; flags if the window is easier to isolate than normal ones (score > threshold)",
+  "Random Forest": "learned from labelled failures; flags if its anomaly probability ≥ 0.5",
+  LSTM: "checks the order of events; flags if an event is outside its top-k predictions",
 }
 
+// only the models that flagged the window
 function VerdictTable({ verdicts }: { verdicts: ModelVerdict[] }) {
   return (
     <Table>
       <TableHeader>
         <TableRow>
           <TableHead>Model</TableHead>
-          <TableHead>Verdict</TableHead>
           <TableHead className="text-right">Score</TableHead>
           <TableHead className="text-right">Threshold</TableHead>
           <TableHead className="text-right">Above normal</TableHead>
@@ -53,12 +56,9 @@ function VerdictTable({ verdicts }: { verdicts: ModelVerdict[] }) {
             <TableCell className="whitespace-normal">
               <p className="font-medium">{v.model}</p>
               <p className="text-xs text-muted-foreground">
-                {v.setting ? `${v.setting}; ` : ""}
-                {rule(v)}
+                {v.setting ? `${v.setting}: ` : ""}
+                {CHECKS[v.model] ?? "flags if score > threshold"}
               </p>
-            </TableCell>
-            <TableCell>
-              <StatusBadge tone={v.flagged ? "critical" : "healthy"} label={v.flagged ? "flagged" : "normal"} />
             </TableCell>
             <TableCell className="text-right tabular-nums">{formatScore(v.score)}</TableCell>
             <TableCell className="text-right tabular-nums">{formatScore(v.threshold)}</TableCell>
@@ -101,6 +101,8 @@ function summaryItems(alert: Alert): [string, string][] {
 }
 
 export function AlertSheet({ alert, onClose }: { alert: Alert | null; onClose: () => void }) {
+  const flagged = alert?.verdicts?.filter((v) => v.flagged) ?? []
+  const notFlagged = alert?.verdicts?.filter((v) => !v.flagged).map((v) => v.model) ?? []
   return (
     <Sheet open={alert !== null} onOpenChange={(open) => !open && onClose()}>
       <SheetContent className="w-full overflow-y-auto data-[side=right]:sm:max-w-xl">
@@ -110,6 +112,7 @@ export function AlertSheet({ alert, onClose }: { alert: Alert | null; onClose: (
               <SheetTitle>{alert.reason}</SheetTitle>
               <SheetDescription className="flex gap-2 pt-1">
                 <StatusBadge tone={alert.severity} label={alert.level ?? alert.severity} />
+                <AgreementBadge alert={alert} />
                 <StatusBadge tone={alert.status === "open" ? "neutral" : "healthy"} label={alert.status} />
               </SheetDescription>
             </SheetHeader>
@@ -173,11 +176,13 @@ export function AlertSheet({ alert, onClose }: { alert: Alert | null; onClose: (
                 </ol>
               </Section>
 
-              {alert.verdicts && alert.verdicts.length > 0 && (
-                <Section title="Every model's verdict on this window">
-                  <VerdictTable verdicts={alert.verdicts} />
+              {flagged.length > 0 && (
+                <Section title={`Models that flagged this window (${flagged.length} of ${alert.verdicts?.length})`}>
+                  <VerdictTable verdicts={flagged} />
                   <p className="text-xs text-muted-foreground">
                     Above normal: share of normal training windows that scored lower (for Random Forest: its probability).
+                    {notFlagged.length > 0 &&
+                      ` Also checked, not flagged: ${notFlagged.join(", ")}. Each model looks at a different property of the window, so a problem can be visible to one and not another.`}
                   </p>
                 </Section>
               )}
